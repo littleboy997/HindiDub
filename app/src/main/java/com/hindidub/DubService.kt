@@ -23,10 +23,12 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import org.json.JSONArray
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
@@ -35,7 +37,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.zip.ZipInputStream
 
 class DubService : Service() {
@@ -43,8 +47,8 @@ class DubService : Service() {
     companion object {
         var resultCode = 0
         var data: Intent? = null
-        const val MODEL_NAME = "vosk-model-small-en-us-0.15"
-        const val MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+        const val MODEL_NAME = "vosk-model-en-us-0.22-lgraph"
+        const val MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-en-us-0.22-lgraph.zip"
     }
 
     @Volatile private var running = false
@@ -57,6 +61,7 @@ class DubService : Service() {
     private lateinit var caption: TextView
     private var projection: MediaProjection? = null
     private val ui = Handler(Looper.getMainLooper())
+    private val exec = Executors.newSingleThreadExecutor()
     private val hideRunnable = Runnable { caption.visibility = View.GONE }
 
     override fun onBind(i: Intent?): IBinder? = null
@@ -84,7 +89,7 @@ class DubService : Service() {
             if (status == TextToSpeech.SUCCESS) {
                 val r = tts.setLanguage(Locale("hi", "IN"))
                 if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    showCaption("Hindi voice install karo: Settings > Text-to-speech", true, 8000)
+                    showCaption("Hindi voice install karo: Settings > Text-to-speech", 8000)
                 }
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(u: String?) {}
@@ -102,9 +107,6 @@ class DubService : Service() {
         )
         translator.downloadModelIfNeeded()
             .addOnSuccessListener { translatorReady = true }
-            .addOnFailureListener {
-                showCaption("Translation model download fail. Internet check karo", true, 8000)
-            }
 
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val proj = mpm.getMediaProjection(resultCode, d)
@@ -119,7 +121,7 @@ class DubService : Service() {
     private fun ensureModel(): File? {
         val dir = File(filesDir, MODEL_NAME)
         if (File(dir, "am").exists()) return dir
-        showCaption("English model download ho raha hai (40MB), 1-2 min ruko...", true, 120000)
+        showCaption("English model download ho raha hai (128MB), 2-4 min ruko...", 300000)
         try {
             val conn = URL(MODEL_URL).openConnection() as HttpURLConnection
             conn.connectTimeout = 20000
@@ -142,11 +144,14 @@ class DubService : Service() {
             }
         } catch (ex: Exception) {
             dir.deleteRecursively()
-            showCaption("Model download fail: " + ex.message, true, 10000)
+            showCaption("Model download fail: " + ex.message, 10000)
             return null
         }
         return if (File(dir, "am").exists()) dir else null
     }
+
+    private fun words(s: String): List<String> =
+        s.split(" ").filter { it.isNotBlank() }
 
     private fun listenLoop(proj: MediaProjection) {
         try {
@@ -174,14 +179,25 @@ class DubService : Service() {
                 .setBufferSizeInBytes(32000)
                 .build()
 
-            showCaption("Taiyar! Ab MX Player mein movie chalao", true, 5000)
+            showCaption("Taiyar! Ab MX Player mein movie chalao", 5000)
             ar.startRecording()
             val buf = ByteArray(4096)
+            var spoken = 0
             while (running) {
                 val n = ar.read(buf, 0, buf.size)
-                if (n > 0 && rec.acceptWaveForm(buf, n)) {
-                    val text = JSONObject(rec.result).optString("text")
-                    if (text.isNotBlank()) translateAndSpeak(text)
+                if (n <= 0) continue
+                if (rec.acceptWaveForm(buf, n)) {
+                    val w = words(JSONObject(rec.result).optString("text"))
+                    if (w.size > spoken) {
+                        translateAndSpeak(w.subList(spoken, w.size).joinToString(" "))
+                    }
+                    spoken = 0
+                } else {
+                    val w = words(JSONObject(rec.partialResult).optString("partial"))
+                    if (w.size - spoken >= 7) {
+                        translateAndSpeak(w.subList(spoken, w.size).joinToString(" "))
+                        spoken = w.size
+                    }
                 }
             }
             ar.stop()
@@ -189,24 +205,52 @@ class DubService : Service() {
             rec.close()
             model.close()
         } catch (ex: Exception) {
-            showCaption("Error: " + ex.message, true, 10000)
+            showCaption("Error: " + ex.message, 10000)
+        }
+    }
+
+    private fun googleTranslate(en: String): String? {
+        return try {
+            val url = URL(
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=hi&dt=t&q=" +
+                    URLEncoder.encode(en, "UTF-8")
+            )
+            val c = url.openConnection() as HttpURLConnection
+            c.connectTimeout = 4000
+            c.readTimeout = 4000
+            c.setRequestProperty("User-Agent", "Mozilla/5.0")
+            val body = c.inputStream.bufferedReader().readText()
+            val arr = JSONArray(body).getJSONArray(0)
+            val sb = StringBuilder()
+            for (i in 0 until arr.length()) sb.append(arr.getJSONArray(i).optString(0))
+            sb.toString().ifBlank { null }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun mlKitTranslate(en: String): String? {
+        if (!translatorReady) return null
+        return try {
+            Tasks.await(translator.translate(en))
+        } catch (e: Exception) {
+            null
         }
     }
 
     private fun translateAndSpeak(en: String) {
-        if (!translatorReady) return
-        translator.translate(en).addOnSuccessListener { hi ->
+        exec.execute {
+            val hi = googleTranslate(en) ?: mlKitTranslate(en) ?: return@execute
             val showCap = getSharedPreferences("p", MODE_PRIVATE).getBoolean("cap", true)
-            if (showCap) showCaption(hi, true, 5000)
+            if (showCap) showCaption(hi, 4000)
             pending++
-            tts.setSpeechRate(if (pending > 2) 1.4f else 1.1f)
+            tts.setSpeechRate(if (pending > 3) 1.5f else if (pending > 1) 1.3f else 1.1f)
             tts.speak(hi, TextToSpeech.QUEUE_ADD, null, "u" + System.nanoTime())
         }
     }
 
-    private fun showCaption(text: String, force: Boolean, ms: Long) {
+    private fun showCaption(text: String, ms: Long) {
         ui.post {
-            if (!force) return@post
             caption.text = text
             caption.visibility = View.VISIBLE
             ui.removeCallbacks(hideRunnable)
@@ -240,6 +284,7 @@ class DubService : Service() {
 
     override fun onDestroy() {
         running = false
+        exec.shutdown()
         runCatching { tts.shutdown() }
         runCatching { translator.close() }
         runCatching { projection?.stop() }
