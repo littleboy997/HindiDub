@@ -47,8 +47,8 @@ class DubService : Service() {
     companion object {
         var resultCode = 0
         var data: Intent? = null
-        const val MODEL_NAME = "vosk-model-en-us-0.22-lgraph"
-        const val MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-en-us-0.22-lgraph.zip"
+        const val MODEL_NAME = "vosk-model-small-en-us-0.15"
+        const val MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
     }
 
     @Volatile private var running = false
